@@ -190,12 +190,138 @@ GROUP_PREFIX = "vodcc:grp:"
 
 _ACTIVE = False
 
-# Originals captured at install time (also tagged on the patched callables so a
-# plugin reload can't capture an already-patched function as the "original").
-_orig_stream_vod = None
-_orig_get_m3u_profile = None
-_orig_reserve = None
-_orig_decrement = None
+# --------------------------------------------------------------------------- #
+# Shared wrapping protocol
+# --------------------------------------------------------------------------- #
+#
+# Other plugins may wrap the same functions (the first is a DV-to-MP4 cache that
+# also wraps `stream_vod`). Every plugin must behave the same whether or not the
+# others are installed, in any load order and through any reload sequence, so
+# all of them follow one protocol instead of each capturing "the original":
+#
+#   * A wrapper calls `wrapper.__wrapped__`, read at CALL time, never a value
+#     captured at install. Rewiring a link therefore takes effect at once.
+#   * A wrapper carries `_plugin_wrap_tag = <plugin key>` and
+#     `_plugin_wrap_self = <itself>`. Only links whose `_plugin_wrap_self` is
+#     the link itself are "protocol links"; a chain is walked only through them
+#     (at most 16, stopping on a repeat). The self-reference matters:
+#     functools.wraps copies EVERY attribute of the function it wraps, so an
+#     ordinary wrapper placed over ours inherits our tag (and has a
+#     `__wrapped__`), but its copied `_plugin_wrap_self` points at our wrapper,
+#     not at itself. Rewriting such a wrapper's `__wrapped__` would not change
+#     what it calls, so it must never be treated as a link.
+#   * Install walks the chain from the current attribute. If our own wrapper is
+#     already in it, it just re-activates. Otherwise it sets
+#     `__wrapped__ = current` and goes on top.
+#   * Uninstall unlinks instead of restoring: on top, put back `__wrapped__`;
+#     deeper under a protocol link, point that parent's `__wrapped__` past us;
+#     otherwise (a non-protocol wrapper hides us) stay in place as a
+#     pass-through (`_ACTIVE` is False).
+#   * Whoever finds the attribute still bare (no `__wrapped__`, no tag, defined
+#     in the owning module) stashes it once as `_plugin_stock_<name>` on the
+#     owning module or class; it is never overwritten.
+#   * Re-entry guard: a greenlet-local depth counter per wrapper. Re-entering a
+#     wrapper within one call means the chain has a cycle (possible only behind
+#     a non-protocol wrapper); log one ERROR per process and call the stock
+#     stash instead of recursing, or raise a clear RuntimeError if there is none.
+#
+# Only the tag name, `__wrapped__` and the stash names must match across
+# plugins; the guard is internal.
+
+PLUGIN_KEY = "dispatcharr_vod_concurrency_fix"
+WRAP_TAG = "_plugin_wrap_tag"
+WRAP_SELF = "_plugin_wrap_self"
+STOCK_PREFIX = "_plugin_stock_"
+MAX_CHAIN = 16
+
+# v1.3.0 and earlier tagged their wrappers with this instead (no protocol).
+_LEGACY_TAG = "_vodcc_patched"
+
+_guard = threading.local()
+_cycle_logged = set()
+# attr -> the module/class our wrapper was last installed into (stash lookup).
+_owners = {}
+
+
+def _orig_stream_vod(*args, **kwargs):
+    return patched_stream_vod.__wrapped__(*args, **kwargs)
+
+
+def _orig_get_m3u_profile(*args, **kwargs):
+    return patched_get_m3u_profile.__wrapped__(*args, **kwargs)
+
+
+def _orig_reserve(*args, **kwargs):
+    return patched_reserve.__wrapped__(*args, **kwargs)
+
+
+def _orig_decrement(*args, **kwargs):
+    return patched_decrement.__wrapped__(*args, **kwargs)
+
+
+def _protocol_entry(attr, owner_getter):
+    """Wrap a hook body with the re-entry guard and the protocol tag.
+
+    Deliberately NOT functools.wraps: that would set `__wrapped__` to the body,
+    and `__wrapped__` is the protocol's next-link pointer.
+    """
+
+    def decorate(body):
+        def entry(*args, **kwargs):
+            depth = getattr(_guard, attr, 0)
+            if depth:
+                return _break_cycle(attr, owner_getter, args, kwargs)
+            setattr(_guard, attr, depth + 1)
+            try:
+                return body(*args, **kwargs)
+            finally:
+                setattr(_guard, attr, depth)
+
+        entry.__name__ = body.__name__
+        entry.__qualname__ = body.__qualname__
+        entry.__doc__ = body.__doc__
+        entry.__module__ = body.__module__
+        setattr(entry, WRAP_TAG, PLUGIN_KEY)
+        setattr(entry, WRAP_SELF, entry)
+        return entry
+
+    return decorate
+
+
+def _break_cycle(attr, owner_getter, args, kwargs):
+    if attr not in _cycle_logged:
+        _cycle_logged.add(attr)
+        logger.error(
+            "[VOD-CC] %s re-entered within one call: the plugin wrapper chain "
+            "has a cycle (another plugin's wrapper does not follow the shared "
+            "wrapping protocol). Calling Dispatcharr's own function directly; "
+            "restart the container to rebuild the chain.", attr,
+        )
+    owner = _owners.get(attr)
+    if owner is None:
+        try:
+            owner = owner_getter()
+        except Exception:
+            owner = None
+    stock = getattr(owner, STOCK_PREFIX + attr, None) if owner is not None else None
+    if stock is None:
+        raise RuntimeError(
+            f"[VOD-CC] cycle in the plugin wrappers for {attr} and no stock "
+            f"function was stashed; restart the container"
+        )
+    return stock(*args, **kwargs)
+
+
+def _views_module():
+    from apps.proxy.vod_proxy import views
+    return views
+
+
+def _manager_class():
+    from apps.proxy.vod_proxy.multi_worker_connection_manager import (
+        MultiWorkerVODConnectionManager,
+    )
+    return MultiWorkerVODConnectionManager
 
 _pid_logged = set()
 
@@ -410,6 +536,7 @@ def _restore_ctx(snap: dict) -> None:
 # Patched: _get_m3u_profile (selection)
 # --------------------------------------------------------------------------- #
 
+@_protocol_entry("_get_m3u_profile", _views_module)
 def patched_get_m3u_profile(m3u_account, profile_id, session_id=None, *args, **kwargs):
     """Group-aware profile selection.
 
@@ -530,6 +657,7 @@ def patched_get_m3u_profile(m3u_account, profile_id, session_id=None, *args, **k
 # Patched: reserve
 # --------------------------------------------------------------------------- #
 
+@_protocol_entry("_check_and_reserve_profile_slot", _manager_class)
 def patched_reserve(self, m3u_profile, *args, **kwargs):
     """Group-aware replacement for `_check_and_reserve_profile_slot`.
 
@@ -619,6 +747,7 @@ def patched_reserve(self, m3u_profile, *args, **kwargs):
 # Patched: decrement / release
 # --------------------------------------------------------------------------- #
 
+@_protocol_entry("_decrement_profile_connections", _manager_class)
 def patched_decrement(self, m3u_profile_id, *args, **kwargs):
     """Group-aware replacement for `_decrement_profile_connections`.
 
@@ -779,6 +908,7 @@ def _extract_stream_args(args, kwargs):
     return request, content_id, session_id
 
 
+@_protocol_entry("stream_vod", _views_module)
 def patched_stream_vod(*args, **kwargs):
     """Wrap `stream_vod`: establish (client_ip, content_uuid, session_id) context
     for the whole VOD request (selection + reservation), and carry it into the
@@ -831,18 +961,150 @@ def patched_stream_vod(*args, **kwargs):
 # Install / uninstall
 # --------------------------------------------------------------------------- #
 
-_PATCH_TAG = "_vodcc_patched"
+def _hooks(vod_views, manager_cls):
+    return (
+        (vod_views, "stream_vod", patched_stream_vod),
+        (vod_views, "_get_m3u_profile", patched_get_m3u_profile),
+        (manager_cls, "_check_and_reserve_profile_slot", patched_reserve),
+        (manager_cls, "_decrement_profile_connections", patched_decrement),
+    )
+
+
+def _is_link(fn) -> bool:
+    """A protocol link: tagged AND self-referencing (a functools.wraps copy of
+    a link carries the tag too, but its self-reference points elsewhere)."""
+    return (fn is not None and getattr(fn, WRAP_TAG, None) is not None
+            and getattr(fn, WRAP_SELF, None) is fn)
+
+
+def _owner_module_name(owner) -> str:
+    if isinstance(owner, type):
+        return owner.__module__
+    return getattr(owner, "__name__", "")
+
+
+def _is_stock(fn, owner) -> bool:
+    return (
+        fn is not None
+        and not hasattr(fn, "__wrapped__")
+        and not hasattr(fn, WRAP_TAG)
+        and getattr(fn, "__module__", None) == _owner_module_name(owner)
+    )
+
+
+def _splice_out(owner, attr, parent, link) -> None:
+    """Point whatever leads to `link` past it (top: the attribute itself)."""
+    nxt = getattr(link, "__wrapped__", None)
+    if parent is None:
+        setattr(owner, attr, nxt)
+    else:
+        parent.__wrapped__ = nxt
+
+
+def _retire_stale(link) -> None:
+    """A copy of this plugin from an earlier load of patch.py: make it a
+    pass-through so the two copies never both coalesce."""
+    g = getattr(link, "__globals__", None)
+    if isinstance(g, dict) and "_ACTIVE" in g:
+        g["_ACTIVE"] = False
+
+
+def _install_hook(owner, attr, wrapper) -> str:
+    """Put `wrapper` into the chain for owner.attr. Returns what happened."""
+    _owners[attr] = owner
+    for _attempt in range(MAX_CHAIN):
+        cur = getattr(owner, attr)
+        parent, link, seen, stale = None, cur, set(), None
+        for _ in range(MAX_CHAIN):
+            if not _is_link(link) or id(link) in seen:
+                break
+            if link is wrapper:
+                return "present"
+            if getattr(link, WRAP_TAG, None) == PLUGIN_KEY:
+                stale = (parent, link)
+                break
+            seen.add(id(link))
+            parent, link = link, getattr(link, "__wrapped__", None)
+        if stale is None:
+            break
+        # Our tag on a different object: an older load of this module.
+        _retire_stale(stale[1])
+        _splice_out(owner, attr, stale[0], stale[1])
+        logger.warning("[VOD-CC] %s: replaced a stale copy of this plugin's wrapper", attr)
+
+    cur = getattr(owner, attr)
+    if cur is not None and getattr(cur, _LEGACY_TAG, False) and not _is_link(cur):
+        # A v1.3.0-or-earlier wrapper still installed (plugin updated without a
+        # restart): make it a pass-through and go on top of it.
+        _retire_stale(cur)
+        logger.warning("[VOD-CC] %s: a pre-1.3.1 copy of this plugin is still "
+                       "installed; it now passes through (restart to remove it)", attr)
+
+    stash = STOCK_PREFIX + attr
+    if not hasattr(owner, stash) and _is_stock(cur, owner):
+        setattr(owner, stash, cur)
+
+    wrapper.__wrapped__ = cur
+    setattr(wrapper, WRAP_TAG, PLUGIN_KEY)
+    setattr(wrapper, WRAP_SELF, wrapper)
+    setattr(owner, attr, wrapper)
+    return "installed"
+
+
+def _uninstall_hook(owner, attr, wrapper) -> bool:
+    """Unlink `wrapper` from the chain. False = hidden behind a non-protocol
+    wrapper, so it stays in place (as a pass-through, `_ACTIVE` being False)."""
+    cur = getattr(owner, attr, None)
+    if cur is wrapper:
+        _splice_out(owner, attr, None, wrapper)
+        return True
+    parent, seen = cur, set()
+    for _ in range(MAX_CHAIN):
+        if not _is_link(parent) or id(parent) in seen:
+            return False
+        nxt = getattr(parent, "__wrapped__", None)
+        if nxt is wrapper:
+            _splice_out(owner, attr, parent, wrapper)
+            return True
+        seen.add(id(parent))
+        parent = nxt
+    return False
+
+
+def _install_into(vod_views, manager_cls) -> None:
+    global _ACTIVE
+    for owner, attr, wrapper in _hooks(vod_views, manager_cls):
+        _install_hook(owner, attr, wrapper)
+    _ACTIVE = True
+
+
+def _uninstall_from(vod_views, manager_cls) -> list:
+    """Deactivate, then unlink every hook. Returns the hooks left in place."""
+    global _ACTIVE
+    _ACTIVE = False
+    stuck = []
+    for owner, attr, wrapper in _hooks(vod_views, manager_cls):
+        try:
+            if not _uninstall_hook(owner, attr, wrapper):
+                stuck.append(attr)
+        except Exception as exc:
+            logger.error("[VOD-CC] uninstall of %s failed: %s", attr, exc)
+            stuck.append(attr)
+    for attr in stuck:
+        logger.warning(
+            "[VOD-CC] %s: another plugin's wrapper (not following the shared "
+            "wrapping protocol) sits above ours, so it stays in place as a "
+            "pass-through; restart the container to remove it", attr,
+        )
+    return stuck
 
 
 def install() -> bool:
-    """Install the monkeypatches. Idempotent and reload-safe."""
-    global _orig_stream_vod, _orig_get_m3u_profile, _orig_reserve, _orig_decrement, _ACTIVE
-
+    """Install the monkeypatches. Idempotent, reload-safe, and safe alongside
+    other plugins that wrap the same functions (see "Shared wrapping protocol")."""
     try:
-        from apps.proxy.vod_proxy import views as vod_views
-        from apps.proxy.vod_proxy.multi_worker_connection_manager import (
-            MultiWorkerVODConnectionManager as M,
-        )
+        vod_views = _views_module()
+        M = _manager_class()
     except Exception as exc:
         logger.error("[VOD-CC] could not import Dispatcharr VOD internals: %s", exc)
         return False
@@ -857,29 +1119,7 @@ def install() -> bool:
             return False
 
     try:
-        cur = vod_views.stream_vod
-        if not getattr(cur, _PATCH_TAG, False):
-            _orig_stream_vod = cur
-        cur = vod_views._get_m3u_profile
-        if not getattr(cur, _PATCH_TAG, False):
-            _orig_get_m3u_profile = cur
-        cur = M._check_and_reserve_profile_slot
-        if not getattr(cur, _PATCH_TAG, False):
-            _orig_reserve = cur
-        cur = M._decrement_profile_connections
-        if not getattr(cur, _PATCH_TAG, False):
-            _orig_decrement = cur
-
-        for fn in (patched_stream_vod, patched_get_m3u_profile,
-                   patched_reserve, patched_decrement):
-            setattr(fn, _PATCH_TAG, True)
-
-        vod_views.stream_vod = patched_stream_vod
-        vod_views._get_m3u_profile = patched_get_m3u_profile
-        M._check_and_reserve_profile_slot = patched_reserve
-        M._decrement_profile_connections = patched_decrement
-
-        _ACTIVE = True
+        _install_into(vod_views, M)
         logger.info(
             "[VOD-CC] installed VOD concurrency-coalescing patch in worker pid=%s",
             os.getpid(),
@@ -892,28 +1132,14 @@ def install() -> bool:
 
 
 def uninstall() -> bool:
-    """Revert the monkeypatches (best effort) and deactivate."""
+    """Deactivate and unlink the monkeypatches (best effort)."""
     global _ACTIVE
     _ACTIVE = False
     try:
-        from apps.proxy.vod_proxy import views as vod_views
-        from apps.proxy.vod_proxy.multi_worker_connection_manager import (
-            MultiWorkerVODConnectionManager as M,
-        )
+        vod_views = _views_module()
+        M = _manager_class()
     except Exception:
         return False
-
-    try:
-        if _orig_stream_vod is not None:
-            vod_views.stream_vod = _orig_stream_vod
-        if _orig_get_m3u_profile is not None:
-            vod_views._get_m3u_profile = _orig_get_m3u_profile
-        if _orig_reserve is not None:
-            M._check_and_reserve_profile_slot = _orig_reserve
-        if _orig_decrement is not None:
-            M._decrement_profile_connections = _orig_decrement
-        logger.info("[VOD-CC] uninstalled patch in worker pid=%s", os.getpid())
-        return True
-    except Exception as exc:
-        logger.error("[VOD-CC] uninstall error: %s", exc)
-        return False
+    stuck = _uninstall_from(vod_views, M)
+    logger.info("[VOD-CC] uninstalled patch in worker pid=%s", os.getpid())
+    return not stuck

@@ -403,6 +403,63 @@ applies the patches. Enable + **restart** to guarantee all workers; confirm from
 the per-worker `[VOD-CC] active … pid=` logs. Runtime enable-without-restart
 relies on the loader's `.reload_token` pull and isn't guaranteed prompt.
 
+## Shared wrapping protocol (v1.3.1)
+
+Through v1.3.0, install captured "the original" of each hooked function into a
+module global and uninstall put it back. That is only safe while nothing else
+wraps the same function. A second plugin that wraps `stream_vod` (a DV-to-MP4
+cache) exposed two latent hazards:
+
+1. **Re-install with a foreign wrapper on top made a cycle.** Install skipped the
+   capture only if the *current* attribute was ours. With another wrapper on
+   top (which already leads back to ours), a second `install()` without an
+   `uninstall()` (plugin.py re-import, which runs `install()`) captured that
+   wrapper as the original: ours -> theirs -> ours -> ... -> RecursionError ->
+   HTTP 500 on every VOD request.
+2. **Uninstall dropped wrappers installed after ours,** because it restored the
+   captured original regardless of what sat above it.
+
+v1.3.1 adopts a protocol agreed with that plugin (only the names below must
+match across plugins; everything else is each plugin's own):
+
+* Each wrapper calls `wrapper.__wrapped__`, read at call time.
+* Each wrapper carries `_plugin_wrap_tag = <plugin key>` and
+  `_plugin_wrap_self = <itself>`. A **protocol link** is a function whose
+  `_plugin_wrap_self` is itself. The self-reference is needed because
+  functools.wraps copies every attribute of the wrapped function: an ordinary
+  wrapper placed over ours would otherwise carry our tag and pass for a link
+  (found by the tests: install then mistook it for a stale copy of this plugin
+  and spliced it out, and uninstall "unlinked" by rewriting a pointer the
+  wrapper never reads).
+* Install walks protocol links from the attribute (max 16, stop on a repeat).
+  Our own wrapper found: just re-activate. A different object with our tag (an
+  earlier load of `patch.py`): make it a pass-through and splice it out.
+  Otherwise go on top with `__wrapped__ = current`.
+* Uninstall unlinks: on top, restore `__wrapped__`; under a protocol link, point
+  that link past us; hidden behind a non-protocol wrapper, stay as a
+  pass-through (`_ACTIVE` False) and log it.
+* `_plugin_stock_<name>` on the owning module or class (for `stream_vod`,
+  `views._plugin_stock_stream_vod`) is set once by whoever finds the attribute
+  bare (no `__wrapped__`, no tag, defined in that module) and never
+  overwritten.
+* Re-entry guard: a greenlet-local depth counter per hook (`threading.local`,
+  gevent-patched, the same mechanism as the request context). Re-entering a
+  hook within one call means a cycle, possible only behind a non-protocol
+  wrapper: log one ERROR per process and call the stash, or raise a clear
+  RuntimeError if there is none. The counter is released when the wrapper
+  returns, before Django iterates the streaming body. None of the four hooked
+  functions calls itself in core, so a legitimate call never trips it.
+* A v1.3.0 wrapper still installed (plugin updated without a restart) is made a
+  pass-through and v1.3.1 goes on top.
+
+`test_shared_wrapping_protocol` drives a stand-in protocol plugin written
+independently from the spec through 54 sequences (both boot orders x every
+single and pairwise reload / re-import of either plugin, uninstall at each chain
+position, both out in either order) plus the non-protocol, cycle, stash, stale
+and legacy cases. Mutation-checked: reverting to v1.3.0's top-only install
+check, restore-instead-of-unlink, dropping the self-reference check, the guard,
+stash protection, or stale/legacy retirement each fails it.
+
 ## Logger level (why the plugin sets its own)
 
 Dispatcharr's `LOGGING` dictConfig names every logger it manages — `apps`,

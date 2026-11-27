@@ -107,6 +107,17 @@ request; a restart patches all of them.
 - For a clean, guaranteed revert across all workers, **restart the container**
   after disabling.
 
+### Alongside other plugins that wrap the same functions (v1.3.1)
+
+Some plugins wrap the same Dispatcharr functions this one does (for example a
+DV-to-MP4 cache plugin also wraps `stream_vod`). From v1.3.1 this plugin follows
+a shared wrapping protocol, so it behaves the same whether or not another such
+plugin is installed, in any load order, and through any enable / disable /
+reload of either one: disabling this plugin removes only its own wrapper, and
+re-enabling or reloading it never stacks it twice. If a plugin that does *not*
+follow the protocol wraps on top of it, disabling leaves this plugin in place as
+a harmless pass-through (the log says so); restart the container to clear it.
+
 ---
 
 ## Troubleshooting

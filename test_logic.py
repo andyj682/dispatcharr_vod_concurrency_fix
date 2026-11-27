@@ -45,6 +45,12 @@ Checks:
     the group pin.
   * Upstream's `_resolve_effective_profile` override keeps counters balanced.
   * The plugin logger sets its own level.
+  * Shared wrapping protocol (v1.3.1): with a second, independently written
+    protocol plugin on the same functions, every boot order and every single or
+    pairwise reload / re-import / uninstall leaves both wrappers working, the
+    stock function reached once and nothing recursing; plus a non-protocol
+    (functools.wraps) wrapper above ours, the cycle guard, the stock stash, a
+    stale copy of this plugin and a still-installed v1.3.0.
 
 Fidelity is the point. The fakes mirror the CURRENT upstream call shapes:
 `native_select` carries v0.31.0's four-parameter signature and `select()` passes
@@ -298,9 +304,9 @@ def setup(profiles):
     ENV = Env()
     for prof in profiles:
         ENV.profiles[prof.id] = prof
-    patch._orig_reserve = FakeManager._orig_reserve
-    patch._orig_decrement = FakeManager._orig_decrement
-    patch._orig_get_m3u_profile = native_select
+    patch.patched_reserve.__wrapped__ = FakeManager._orig_reserve
+    patch.patched_decrement.__wrapped__ = FakeManager._orig_decrement
+    patch.patched_get_m3u_profile.__wrapped__ = native_select
     patch._ACTIVE = True
     patch._script_cache.clear()
 
@@ -462,13 +468,13 @@ class Core:
 
 def open_request(core, g, ip, uuid, sid, chunks=4):
     """Run the patched stream_vod in greenlet `g`, core answering for `sid`."""
-    saved = patch._orig_stream_vod
-    patch._orig_stream_vod = lambda *a, **k: core.response(sid, chunks)
+    saved = getattr(patch.patched_stream_vod, "__wrapped__", None)
+    patch.patched_stream_vod.__wrapped__ = lambda *a, **k: core.response(sid, chunks)
     try:
         with g:
             return patch.patched_stream_vod({"ip": ip}, "movie", uuid, sid)
     finally:
-        patch._orig_stream_vod = saved
+        patch.patched_stream_vod.__wrapped__ = saved
 
 
 def pull(g, resp, n=None):
@@ -786,13 +792,13 @@ def open_sessionless(g, ip, uuid):
     """A request with no session id that core answers with a 301. On v0.34.1
     that 301 may point at an EXISTING session (core's session resume); either
     way core reserves nothing on it."""
-    saved = patch._orig_stream_vod
-    patch._orig_stream_vod = lambda *a, **k: FakeRedirect()
+    saved = getattr(patch.patched_stream_vod, "__wrapped__", None)
+    patch.patched_stream_vod.__wrapped__ = lambda *a, **k: FakeRedirect()
     try:
         with g:
             return patch.patched_stream_vod({"ip": ip}, "movie", uuid, None)
     finally:
-        patch._orig_stream_vod = saved
+        patch.patched_stream_vod.__wrapped__ = saved
 
 
 def test_core_session_resume_v0_34():
@@ -1025,7 +1031,7 @@ def test_backwards_compatible_with_pre_v0_31_callers():
                                    or cur < prof.max_streams) else None
         return None
 
-    patch._orig_get_m3u_profile = native_select_v0_30
+    patch.patched_get_m3u_profile.__wrapped__ = native_select_v0_30
     ip, uuid = "10.0.0.5", "content-uuid-legacy"
 
     # Old caller shape: three positional args, no restrict keyword at all.
@@ -1192,8 +1198,8 @@ def test_manager_hook_signature_parity():
         seen["decrement"] = (args, kwargs)
         return FakeManager._orig_decrement(self, pid)
 
-    patch._orig_reserve = recording_reserve
-    patch._orig_decrement = recording_decrement
+    patch.patched_reserve.__wrapped__ = recording_reserve
+    patch.patched_decrement.__wrapped__ = recording_decrement
 
     patch._set_ctx("10.0.0.5", "content-uuid-hooks", "S-hooks")
     ok = patch.patched_reserve(MGR, p3, "future_positional", future_kw=1)
@@ -1207,6 +1213,347 @@ def test_manager_hook_signature_parity():
     check("slot released exactly once despite the extra args",
           ENV.profile_counts[3] == 0 and not ENV.store)
     patch._reset_ctx()
+
+
+# --------------------------------------------------------------------------- #
+# Shared wrapping protocol (v1.3.1)
+# --------------------------------------------------------------------------- #
+VIEWS_NAME = "apps.proxy.vod_proxy.views"
+MGR_NAME = "apps.proxy.vod_proxy.multi_worker_connection_manager"
+
+
+def _fake_owners():
+    """A fresh fake views module and manager class whose functions look stock
+    (defined in the owning module), plus a hit counter for each."""
+    hits = {"stream_vod": 0, "_get_m3u_profile": 0, "reserve": 0, "decrement": 0}
+    views = types.ModuleType(VIEWS_NAME)
+
+    def stream_vod(*a, **k):
+        hits["stream_vod"] += 1
+        return "STOCK"
+
+    def _get_m3u_profile(*a, **k):
+        hits["_get_m3u_profile"] += 1
+        return None
+
+    for fn in (stream_vod, _get_m3u_profile):
+        fn.__module__ = VIEWS_NAME
+        setattr(views, fn.__name__, fn)
+
+    def _check_and_reserve_profile_slot(self, m3u_profile):
+        hits["reserve"] += 1
+        return True
+
+    def _decrement_profile_connections(self, m3u_profile_id):
+        hits["decrement"] += 1
+
+    for fn in (_check_and_reserve_profile_slot, _decrement_profile_connections):
+        fn.__module__ = MGR_NAME
+    Mgr = type("MultiWorkerVODConnectionManager", (), {
+        "__module__": MGR_NAME,
+        "_check_and_reserve_profile_slot": _check_and_reserve_profile_slot,
+        "_decrement_profile_connections": _decrement_profile_connections,
+    })
+    return views, Mgr, hits
+
+
+class StandIn:
+    """Another plugin following the shared protocol, written independently
+    from the spec (it shares no code with patch.py)."""
+
+    def __init__(self, key, owner, attr):
+        self.key, self.owner, self.attr = key, owner, attr
+        self.active = False
+        self.hits = 0
+
+        def w(*a, **k):
+            if self.active:
+                self.hits += 1
+            return w.__wrapped__(*a, **k)
+
+        w._plugin_wrap_tag = key
+        w._plugin_wrap_self = w
+        self.w = w
+
+    def _links(self):
+        link, seen = getattr(self.owner, self.attr), set()
+        for _ in range(16):
+            if not _is_protocol_link(link) or id(link) in seen:
+                return
+            yield link
+            seen.add(id(link))
+            link = getattr(link, "__wrapped__", None)
+
+    def install(self):
+        self.active = True
+        if any(l is self.w for l in self._links()):
+            return
+        cur = getattr(self.owner, self.attr)
+        owner_mod = (self.owner.__module__ if isinstance(self.owner, type)
+                     else self.owner.__name__)
+        stash = "_plugin_stock_" + self.attr
+        if (not hasattr(self.owner, stash) and not hasattr(cur, "__wrapped__")
+                and not hasattr(cur, "_plugin_wrap_tag")
+                and getattr(cur, "__module__", None) == owner_mod):
+            setattr(self.owner, stash, cur)
+        self.w.__wrapped__ = cur
+        setattr(self.owner, self.attr, self.w)
+
+    def uninstall(self):
+        self.active = False
+        cur = getattr(self.owner, self.attr)
+        if cur is self.w:
+            setattr(self.owner, self.attr, self.w.__wrapped__)
+            return
+        for link in self._links():
+            if getattr(link, "__wrapped__", None) is self.w:
+                link.__wrapped__ = self.w.__wrapped__
+                return
+
+
+def _is_protocol_link(fn):
+    return (fn is not None and getattr(fn, "_plugin_wrap_tag", None) is not None
+            and getattr(fn, "_plugin_wrap_self", None) is fn)
+
+
+def _chain(owner, attr):
+    out, link, seen = [], getattr(owner, attr), set()
+    while _is_protocol_link(link) and id(link) not in seen:
+        out.append(link._plugin_wrap_tag)
+        seen.add(id(link))
+        link = getattr(link, "__wrapped__", None)
+    return out
+
+
+class CC:
+    """This plugin, driven the way Dispatcharr drives it."""
+
+    def __init__(self, views, Mgr):
+        self.views, self.Mgr = views, Mgr
+
+    def install(self):
+        patch._install_into(self.views, self.Mgr)
+
+    def uninstall(self):
+        return patch._uninstall_from(self.views, self.Mgr)
+
+
+def test_shared_wrapping_protocol():
+    """Two plugins wrapping the same functions: every boot order, every
+    single-plugin reload / re-import / uninstall sequence. Both wrappers keep
+    working, nothing recurses, Dispatcharr's own function is always reached
+    exactly once, and neither plugin's install or uninstall disturbs the other."""
+    print("test_shared_wrapping_protocol")
+    import itertools
+    saved_wrapped = {n: getattr(getattr(patch, n), "__wrapped__", None) for n in
+                     ("patched_stream_vod", "patched_get_m3u_profile",
+                      "patched_reserve", "patched_decrement")}
+    saved_extract, saved_active = patch._extract_stream_args, patch._ACTIVE
+    cc_hits = [0]
+
+    def counting_extract(args, kwargs):
+        cc_hits[0] += 1
+        return None, None, None        # -> straight through to the next link
+
+    patch._extract_stream_args = counting_extract
+    import logging
+    saved_level = patch.logger.level
+    patch.logger.setLevel(logging.CRITICAL)   # the warnings below are expected
+    try:
+        def world():
+            views, Mgr, hits = _fake_owners()
+            plugins = {
+                "cc": CC(views, Mgr),
+                "dv": StandIn("dispatcharr_dv_mp4_cache", views, "stream_vod"),
+                "dvm": StandIn("dispatcharr_other", Mgr, "_check_and_reserve_profile_slot"),
+            }
+            return views, Mgr, hits, plugins
+
+        def call(views, Mgr, hits, plugins):
+            for k in hits:
+                hits[k] = 0
+            for p in ("dv", "dvm"):
+                plugins[p].hits = 0
+            cc_hits[0] = 0
+            r = views.stream_vod(None, "movie", None, None)
+            ok = Mgr()._check_and_reserve_profile_slot(object())
+            return r == "STOCK" and ok is True
+
+        def expect(tag, views, Mgr, hits, plugins, installed):
+            try:
+                ok = call(views, Mgr, hits, plugins)
+                err = None
+            except RecursionError:
+                ok, err = False, "RecursionError"
+            want_cc = 1 if "cc" in installed else 0
+            want_dv = 1 if "dv" in installed else 0
+            want_dvm = 1 if "dv" in installed else 0
+            good = (ok and err is None
+                    and hits["stream_vod"] == 1 and hits["reserve"] == 1
+                    and cc_hits[0] == want_cc
+                    and plugins["dv"].hits == want_dv
+                    and plugins["dvm"].hits == want_dvm
+                    and len(_chain(views, "stream_vod")) == len(installed & {"cc", "dv"})
+                    and len(_chain(Mgr, "_check_and_reserve_profile_slot"))
+                    == len(installed & {"cc", "dv"}))
+            return good, (err, dict(hits), cc_hits[0], plugins["dv"].hits,
+                          _chain(views, "stream_vod"))
+
+        def boot(plugins, order):
+            for name in order:
+                if name == "dv":
+                    plugins["dv"].install(); plugins["dvm"].install()
+                else:
+                    plugins["cc"].install()
+
+        def op(plugins, name, kind):
+            targets = [plugins["dv"], plugins["dvm"]] if name == "dv" else [plugins["cc"]]
+            for t in targets:
+                if kind in ("reload", "uninstall"):
+                    t.uninstall()
+                if kind in ("reload", "reimport", "install"):
+                    t.install()
+
+        failures = []
+        orders = [("cc", "dv"), ("dv", "cc")]
+        kinds = ["reload", "reimport"]
+        n = 0
+        for order in orders:
+            # boot only
+            v, M, h, pl = world(); boot(pl, order)
+            good, info = expect("boot", v, M, h, pl, {"cc", "dv"})
+            n += 1
+            if not good:
+                failures.append((order, "boot", info))
+            # every single op and every pair of ops
+            steps = [(p, k) for p in ("cc", "dv") for k in kinds]
+            for seq in list(itertools.product(steps, repeat=1)) + \
+                    list(itertools.product(steps, repeat=2)):
+                v, M, h, pl = world(); boot(pl, order)
+                for p, k in seq:
+                    op(pl, p, k)
+                good, info = expect(seq, v, M, h, pl, {"cc", "dv"})
+                n += 1
+                if not good:
+                    failures.append((order, seq, info))
+            # uninstall each plugin at its chain position, then put it back
+            for gone in ("cc", "dv"):
+                v, M, h, pl = world(); boot(pl, order)
+                op(pl, gone, "uninstall")
+                good, info = expect(("uninstall", gone), v, M, h, pl,
+                                    {"cc", "dv"} - {gone})
+                n += 1
+                if not good:
+                    failures.append((order, ("uninstall", gone), info))
+                op(pl, gone, "install")
+                good, info = expect(("reinstall", gone), v, M, h, pl, {"cc", "dv"})
+                n += 1
+                if not good:
+                    failures.append((order, ("reinstall", gone), info))
+            # both out, in either order: back to the bare stock functions
+            for first in ("cc", "dv"):
+                v, M, h, pl = world(); stock = v.stream_vod; stock_r = M._check_and_reserve_profile_slot
+                boot(pl, order)
+                op(pl, first, "uninstall"); op(pl, "dv" if first == "cc" else "cc", "uninstall")
+                n += 1
+                if not (v.stream_vod is stock and M._check_and_reserve_profile_slot is stock_r):
+                    failures.append((order, ("both out", first), _chain(v, "stream_vod")))
+        for f in failures[:5]:
+            print("     ", f)
+        check(f"{n} boot-order/reload/uninstall sequences: both wrappers run once, "
+              f"stock reached once, no recursion, no duplicates", not failures)
+
+        # Stock stash: set once by whoever finds the bare function, never overwritten.
+        for order in orders:
+            v, M, h, pl = world(); stock = v.stream_vod
+            boot(pl, order)
+            op(pl, "cc", "reload"); op(pl, "dv", "reload")
+            check(f"stash = Dispatcharr's own function ({'/'.join(order)} boot)",
+                  getattr(v, "_plugin_stock_stream_vod", None) is stock)
+
+        # A non-protocol wrapper above us: uninstall can't unlink, so we stay
+        # as a pass-through; a re-install then forms a cycle, which the guard
+        # breaks by calling the stash instead of recursing.
+        def non_protocol(owner, attr):
+            import functools
+            inner = getattr(owner, attr)
+
+            @functools.wraps(inner)
+            def np_wrapper(*a, **k):
+                return inner(*a, **k)
+            setattr(owner, attr, np_wrapper)
+
+        v, M, h, pl = world(); pl["cc"].install(); non_protocol(v, "stream_vod")
+        stuck = pl["cc"].uninstall()
+        cc_hits[0] = 0; h["stream_vod"] = 0
+        r = v.stream_vod(None, "movie", None, None)
+        check("hidden behind a non-protocol wrapper: reported, left as a pass-through",
+              stuck == ["stream_vod"] and r == "STOCK" and cc_hits[0] == 0
+              and h["stream_vod"] == 1)
+        patch._cycle_logged.clear()
+        pl["cc"].install()
+        cc_hits[0] = 0; h["stream_vod"] = 0
+        try:
+            r = v.stream_vod(None, "movie", None, None); err = None
+        except RecursionError:
+            err = "RecursionError"
+        check("re-install behind it forms a cycle: guard calls the stash once, no recursion",
+              err is None and r == "STOCK" and h["stream_vod"] == 1
+              and "stream_vod" in patch._cycle_logged)
+        check("the guard resets after the call",
+              getattr(patch._guard, "stream_vod", 0) == 0)
+
+        # Same cycle with no stash (a non-protocol wrapper was there first).
+        v, M, h, pl = world(); non_protocol(v, "stream_vod")
+        pl["cc"].install(); non_protocol(v, "stream_vod")
+        pl["cc"].uninstall(); pl["cc"].install()
+        try:
+            v.stream_vod(None, "movie", None, None); err = None
+        except RuntimeError as e:
+            err = "RuntimeError" if not isinstance(e, RecursionError) else "RecursionError"
+        check("cycle with no stash: a clear RuntimeError, not RecursionError",
+              err == "RuntimeError" and not hasattr(v, "_plugin_stock_stream_vod"))
+
+        # A stale copy of this plugin (an earlier load of patch.py) in the chain.
+        v, M, h, pl = world(); stock = v.stream_vod
+        g = {"_ACTIVE": True}
+        exec("def stale(*a, **k):\n    return stale.__wrapped__(*a, **k)\n", g)
+        stale = g["stale"]; stale.__wrapped__ = stock
+        stale._plugin_wrap_tag = patch.PLUGIN_KEY
+        stale._plugin_wrap_self = stale
+        v.stream_vod = stale
+        pl["cc"].install()
+        check("stale copy of this plugin: retired and spliced out",
+              g["_ACTIVE"] is False and v.stream_vod is patch.patched_stream_vod
+              and patch.patched_stream_vod.__wrapped__ is stock)
+
+        # A v1.3.0 wrapper still installed (updated without a restart).
+        v, M, h, pl = world(); stock = v.stream_vod
+        g = {"_ACTIVE": True, "_orig": stock}
+        exec("def legacy(*a, **k):\n    return _orig(*a, **k)\n", g)
+        legacy = g["legacy"]; legacy._vodcc_patched = True
+        v.stream_vod = legacy
+        pl["cc"].install()
+        cc_hits[0] = 0; h["stream_vod"] = 0
+        r = v.stream_vod(None, "movie", None, None)
+        check("v1.3.0 copy still installed: made a pass-through, we go on top",
+              g["_ACTIVE"] is False and v.stream_vod is patch.patched_stream_vod
+              and r == "STOCK" and cc_hits[0] == 1 and h["stream_vod"] == 1)
+
+        check("our wrappers carry the protocol tag, not a functools __wrapped__ body",
+              all(getattr(getattr(patch, n), "_plugin_wrap_tag", None) == patch.PLUGIN_KEY
+                  for n in saved_wrapped))
+    finally:
+        patch.logger.setLevel(saved_level)
+        patch._extract_stream_args = saved_extract
+        patch._ACTIVE = saved_active
+        for n, w in saved_wrapped.items():
+            fn = getattr(patch, n)
+            if w is None:
+                if hasattr(fn, "__wrapped__"):
+                    del fn.__wrapped__
+            else:
+                fn.__wrapped__ = w
 
 
 if __name__ == "__main__":
@@ -1227,6 +1574,7 @@ if __name__ == "__main__":
     test_upstream_effective_profile_override()
     test_logger_has_its_own_level()
     test_manager_hook_signature_parity()
+    test_shared_wrapping_protocol()
     print()
     if _failures:
         print(f"{len(_failures)} check(s) FAILED: {_failures}")
